@@ -35,7 +35,7 @@
             </nav>
             <div class="system-status">
                 <div class="status-indicator"></div>
-                <span>ML Model: Active</span>
+                <span>Checking backend…</span>
             </div>
         </aside>
 
@@ -71,24 +71,24 @@
                         <i data-lucide="trending-up" class="blue"></i>
                         <span>Live Transactions</span>
                     </div>
-                    <div class="stat-value" id="tx-count">1,284</div>
-                    <div class="stat-footer">+12% from last hour</div>
+                    <div class="stat-value" id="tx-count">—</div>
+                    <div class="stat-footer">Current API sample</div>
                 </div>
                 <div class="stat-card">
                     <div class="stat-header">
                         <i data-lucide="alert-octagon" class="red"></i>
                         <span>Threats Blocked</span>
                     </div>
-                    <div class="stat-value" id="threat-count">42</div>
-                    <div class="stat-footer text-red">High Risk Detected</div>
+                    <div class="stat-value" id="threat-count">—</div>
+                    <div class="stat-footer text-red">Flagged sample transactions</div>
                 </div>
                 <div class="stat-card">
                     <div class="stat-header">
                         <i data-lucide="zap" class="purple"></i>
                         <span>Avg. Risk Score</span>
                     </div>
-                    <div class="stat-value" id="avg-risk">12.4%</div>
-                    <div class="stat-footer">System Stable</div>
+                    <div class="stat-value" id="avg-risk">—</div>
+                    <div class="stat-footer">Average of latest API batch</div>
                 </div>
             </div>
 
@@ -172,6 +172,7 @@
         </div>
     </div>
 
+    <script src="config.js"></script>
     <script src="dashboard.js"></script>
     <script>lucide.createIcons();</script>
 </body>
