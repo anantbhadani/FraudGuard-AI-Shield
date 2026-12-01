@@ -60,6 +60,7 @@ class FraudDetector:
             except FileNotFoundError: raw=self.create_dummy_data()
         else: raw=source
         df=self.normalise(raw); X=df[FEATURES]; y=df["is_fraud"]
+        if int(y.value_counts().min()) < 2: raise ValueError("At least two examples from each target class are required.")
         Xtr,Xte,ytr,yte=train_test_split(X,y,test_size=.2,random_state=42,stratify=y)
         scaler=StandardScaler(); xtr=scaler.fit_transform(Xtr); xte=scaler.transform(Xte)
         model=xgb.XGBClassifier(n_estimators=120,max_depth=4,learning_rate=.08,subsample=.9,colsample_bytree=.9,
