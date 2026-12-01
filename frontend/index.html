@@ -43,11 +43,11 @@
         <main class="main-content">
             <header class="header">
                 <div>
-                    <h1>Live Fraud Detection Dashboard</h1>
-                    <p class="subtitle">Real-time payment monitoring system</p>
+                    <h1>FraudGuard AI Shield Dashboard</h1>
+                    <p class="subtitle">Historical transaction samples • prototype risk analysis</p>
                 </div>
                 <div class="header-controls">
-                    <div class="selector-group">
+                    <div class="selector-group" title="Changes the displayed currency symbol only; no foreign-exchange conversion is applied.">
                         <img id="country-flag" src="https://flagcdn.com/w40/in.png" alt="Country Flag"
                             class="flag-icon">
                         <select id="country-selector" class="header-select">
@@ -95,14 +95,14 @@
             <div class="dashboard-grid">
                 <!-- Charts Section -->
                 <div class="chart-container glass">
-                    <h3>Risk Probability Trend</h3>
+                    <h3>Risk Score Trend (sample data)</h3>
                     <canvas id="riskChart"></canvas>
                 </div>
 
                 <!-- Live Logs Section -->
                 <div class="logs-container glass">
                     <div class="logs-header">
-                        <h3>Live Transaction Feed</h3>
+                        <h3>Historical Sample Feed</h3>
                         <button class="btn-refresh" id="refresh-btn">
                             <i data-lucide="refresh-cw"></i>
                         </button>
