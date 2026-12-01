@@ -1,279 +1,191 @@
-const API_URL = 'http://localhost:5000';
-let currentCurrency = '₹';
+const API_URL = (window.FRAUDGUARD_API_URL || "").replace(/\/$/, "");
+let currentCurrency = "₹";
+let allTransactions = [];
+const latestTransactions = new Map();
+const byId = (id) => document.getElementById(id);
+const apiConfigured = Boolean(API_URL);
 
-// Handle Country/Currency Switch
-const countrySelector = document.getElementById('country-selector');
-const countryFlag = document.getElementById('country-flag');
-
-countrySelector.addEventListener('change', (e) => {
-    const option = e.target.options[e.target.selectedIndex];
-    currentCurrency = option.getAttribute('data-currency');
-    const countryCode = e.target.value;
-
-    // Update Flag (using flagcdn)
-    countryFlag.src = `https://flagcdn.com/w40/${countryCode === 'eu' ? 'eu' : countryCode}.png`;
-
-    // Refresh UI with new currency
-    fetchTransactions();
+const countrySelector = byId("country-selector");
+countrySelector.addEventListener("change", (event) => {
+  const option = event.target.options[event.target.selectedIndex];
+  currentCurrency = option.dataset.currency || "₹";
+  const code = event.target.value;
+  byId("country-flag").src = `https://flagcdn.com/w40/${code === "eu" ? "eu" : code}.png`;
+  renderLogs();
 });
 
-// Initialize Chart
-const ctx = document.getElementById('riskChart').getContext('2d');
-let riskChart = new Chart(ctx, {
-    type: 'line',
-    data: {
-        labels: [],
-        datasets: [{
-            label: 'Risk Score (%)',
-            data: [],
-            borderColor: '#6366f1',
-            backgroundColor: 'rgba(99, 102, 241, 0.1)',
-            fill: true,
-            tension: 0.4
-        }]
-    },
-    options: {
-        responsive: true,
-        plugins: {
-            legend: { display: false }
-        },
-        scales: {
-            y: {
-                beginAtZero: true,
-                max: 100,
-                grid: { color: 'rgba(255, 255, 255, 0.05)' }
-            },
-            x: {
-                grid: { display: false }
-            }
-        }
-    }
+const riskChart = new Chart(byId("riskChart").getContext("2d"), {
+  type: "line",
+  data: { labels: [], datasets: [{ label: "Risk score (%)", data: [],
+    borderColor: "#6366f1", backgroundColor: "rgba(99,102,241,.1)", fill: true, tension: .35 }] },
+  options: { responsive: true, plugins: { legend: { display: false } },
+    scales: { y: { beginAtZero: true, max: 100 }, x: { grid: { display: false } } } }
 });
 
-// Global state to persist history
-let allTransactions = JSON.parse(localStorage.getItem('transactionHistory')) || [];
-window.latestTransactions = {};
-
-// Populate lookup map on startup
-allTransactions.forEach(t => window.latestTransactions[t.id] = t);
-
-// Fetch Live Transactions
-async function fetchTransactions() {
-    try {
-        const response = await fetch(`${API_URL}/stream`);
-        const data = await response.json();
-
-        let hasNew = false;
-        // Merge new transactions, avoiding duplicates
-        data.forEach(txn => {
-            if (!allTransactions.find(t => t.id === txn.id)) {
-                allTransactions.unshift(txn); // Prepend new ones
-                window.latestTransactions[txn.id] = txn;
-                hasNew = true;
-            }
-        });
-
-        // Limit history to 100 for performance and persistence
-        if (allTransactions.length > 100) {
-            allTransactions = allTransactions.slice(0, 100);
-        }
-
-        if (hasNew) {
-            localStorage.setItem('transactionHistory', JSON.stringify(allTransactions));
-        }
-
-        updateLogs(allTransactions);
-        updateChart(data);
-    } catch (err) {
-        console.error('Backend not running? Ensure app.py is active.', err);
-    }
+function showApiStatus(message, ok = false) {
+  const status = document.querySelector(".system-status span");
+  status.textContent = message;
+  const dot = document.querySelector(".status-indicator");
+  dot.style.background = ok ? "#10b981" : "#ef4444";
+  dot.style.boxShadow = ok ? "0 0 10px #10b981" : "0 0 10px #ef4444";
 }
 
-function updateLogs(transactions) {
-    const logsList = document.getElementById('transaction-logs');
-    logsList.innerHTML = '';
-
-    transactions.forEach(txn => {
-        const logItem = document.createElement('div');
-        logItem.className = `log-item ${txn.is_suspicious ? 'suspicious' : ''}`;
-
-        logItem.innerHTML = `
-            <div class="log-info">
-                <div class="log-amount">${currentCurrency}${txn.transaction_amount.toLocaleString()}</div>
-                <span>${txn.id} • ${txn.device_type === 0 ? 'Mobile' : (txn.device_type === 1 ? 'Web' : 'API')}</span>
-            </div>
-            <div class="log-actions">
-                <div class="log-risk" style="color: ${txn.is_suspicious ? '#ef4444' : '#10b981'}">
-                    ${txn.risk_score}% Risk
-                </div>
-                <button class="btn-view-more" onclick="showTransactionDetails('${txn.id}')">View More</button>
-            </div>
-        `;
-        logsList.appendChild(logItem);
-    });
+async function apiFetch(path, options = {}) {
+  if (!apiConfigured) throw new Error("Backend API URL is not configured. Set it in frontend/config.js after deploying the Flask service.");
+  const response = await fetch(`${API_URL}${path}`, options);
+  let body = {};
+  try { body = await response.json(); } catch (_) { body = {}; }
+  if (!response.ok) throw new Error(body.error || `Request failed (${response.status})`);
+  return body;
 }
 
-// Global function to show modal
-window.showTransactionDetails = (txnId) => {
-    const txn = window.latestTransactions[txnId];
-    if (!txn) return;
+function textCell(parent, tag, className, value) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  node.textContent = value == null ? "—" : String(value);
+  parent.appendChild(node);
+  return node;
+}
 
-    const modal = document.getElementById('details-modal');
-    const content = document.getElementById('modal-details-content');
+function renderLogs() {
+  const list = byId("transaction-logs");
+  list.replaceChildren();
+  if (!allTransactions.length) {
+    textCell(list, "div", "log-item loading", apiConfigured ? "No transactions returned by the API." : "Dashboard preview: configure the backend API to load predictions.");
+    return;
+  }
+  allTransactions.forEach((txn) => {
+    const item = document.createElement("div");
+    item.className = `log-item ${txn.is_suspicious ? "suspicious" : ""}`;
+    const info = document.createElement("div"); info.className = "log-info";
+    textCell(info, "div", "log-amount", `${currentCurrency}${Number(txn.transaction_amount || 0).toLocaleString()}`);
+    textCell(info, "span", "", `${txn.id || "TXN"} • ${["Mobile","Web","API"][Number(txn.device_type)] || "Unknown"}`);
+    const actions = document.createElement("div"); actions.className = "log-actions";
+    const risk = textCell(actions, "div", "log-risk", `${Number(txn.risk_score || 0).toFixed(2)}% Risk`);
+    risk.style.color = txn.is_suspicious ? "#ef4444" : "#10b981";
+    const button = textCell(actions, "button", "btn-view-more", "View More");
+    button.type = "button";
+    button.addEventListener("click", () => showTransactionDetails(txn.id));
+    item.append(info, actions); list.appendChild(item);
+  });
+}
 
-    content.innerHTML = `
-        <div class="detail-row">
-            <span class="detail-label">Transaction ID</span>
-            <span class="detail-value">${txn.id}</span>
-        </div>
-        <div class="detail-row">
-            <span class="detail-label">User ID</span>
-            <span class="detail-value">${txn.user_id}</span>
-        </div>
-        <div class="detail-row">
-            <span class="detail-label">Amount</span>
-            <span class="detail-value">${currentCurrency}${txn.transaction_amount.toLocaleString()}</span>
-        </div>
-        <div class="detail-row">
-            <span class="detail-label">Time (Hour)</span>
-            <span class="detail-value">${txn.transaction_hour}:00</span>
-        </div>
-        <div class="detail-row">
-            <span class="detail-label">Device Type</span>
-            <span class="detail-value">${txn.device_type === 0 ? 'Mobile' : (txn.device_type === 1 ? 'Web' : 'API')}</span>
-        </div>
-        <div class="detail-row">
-            <span class="detail-label">Location Change</span>
-            <span class="detail-value">${txn.location_change ? 'Yes 🚩' : 'No'}</span>
-        </div>
-        <div class="detail-row">
-            <span class="detail-label">Risk Level</span>
-            <span class="detail-value" style="color: ${txn.is_suspicious ? '#ef4444' : '#10b981'}">
-                ${txn.risk_score}% (${txn.is_suspicious ? 'Suspicious' : 'Safe'})
-            </span>
-        </div>
-        <div class="detail-row">
-            <span class="detail-label">AI Score</span>
-            <span class="detail-value">${txn.details.ai_intelligence}%</span>
-        </div>
-        <div class="detail-row">
-            <span class="detail-label">Rule Flags</span>
-            <span class="detail-value">${txn.details.rule_flags}%</span>
-        </div>
-        
-        <div class="detail-reasoning">
-            <strong>AI Logic Breakdown:</strong>
-            <p>${txn.reasoning}</p>
-        </div>
-    `;
+function showTransactionDetails(id) {
+  const txn = latestTransactions.get(id);
+  if (!txn) return;
+  const content = byId("modal-details-content");
+  content.replaceChildren();
+  const rows = [
+    ["Transaction ID", txn.id], ["User ID", txn.user_id],
+    ["Amount", `${currentCurrency}${Number(txn.transaction_amount || 0).toLocaleString()}`],
+    ["Time (hour)", txn.transaction_hour == null ? "—" : `${txn.transaction_hour}:00`],
+    ["Device", ["Mobile","Web","API"][Number(txn.device_type)] || "Unknown"],
+    ["Location change", txn.location_change ? "Yes" : "No"],
+    ["Risk", `${txn.risk_score}% (${txn.is_suspicious ? "Suspicious" : "Not flagged"})`],
+    ["XGBoost score", `${txn.details?.ai_intelligence ?? "—"}%`],
+    ["Anomaly score", `${txn.details?.anomaly_score ?? "—"}%`],
+    ["Rule score", `${txn.details?.rule_flags ?? "—"}%`]
+  ];
+  rows.forEach(([label, value]) => {
+    const row = document.createElement("div"); row.className = "detail-row";
+    textCell(row, "span", "detail-label", label);
+    textCell(row, "span", "detail-value", value);
+    content.appendChild(row);
+  });
+  const reason = document.createElement("div"); reason.className = "detail-reasoning";
+  textCell(reason, "strong", "", "Risk explanation");
+  textCell(reason, "p", "", txn.reasoning || "No explanation supplied.");
+  content.appendChild(reason);
+  byId("details-modal").classList.remove("hidden");
+}
 
-    modal.classList.remove('hidden');
-    lucide.createIcons();
-};
-
-// Close modal logic
-document.getElementById('close-modal').onclick = () => {
-    document.getElementById('details-modal').classList.add('hidden');
-};
-
-// Close on click outside
-window.onclick = (event) => {
-    const modal = document.getElementById('details-modal');
-    if (event.target == modal) {
-        modal.classList.add('hidden');
-    }
-};
+byId("close-modal").addEventListener("click", () => byId("details-modal").classList.add("hidden"));
+window.addEventListener("click", (event) => {
+  if (event.target === byId("details-modal")) byId("details-modal").classList.add("hidden");
+});
 
 function updateChart(transactions) {
-    const now = new Date();
-    const timeLabel = `${now.getHours()}:${now.getMinutes()}:${now.getSeconds()}`;
-
-    const avgRisk = transactions.reduce((acc, curr) => acc + curr.risk_score, 0) / transactions.length;
-
-    riskChart.data.labels.push(timeLabel);
-    riskChart.data.datasets[0].data.push(avgRisk);
-
-    if (riskChart.data.labels.length > 10) {
-        riskChart.data.labels.shift();
-        riskChart.data.datasets[0].data.shift();
-    }
-
-    riskChart.update();
-
-    // Update top stats
-    document.getElementById('avg-risk').innerText = `${avgRisk.toFixed(1)}%`;
+  if (!transactions.length) return;
+  const avg = transactions.reduce((sum, txn) => sum + Number(txn.risk_score || 0), 0) / transactions.length;
+  riskChart.data.labels.push(new Date().toLocaleTimeString());
+  riskChart.data.datasets[0].data.push(Number(avg.toFixed(2)));
+  if (riskChart.data.labels.length > 10) {
+    riskChart.data.labels.shift(); riskChart.data.datasets[0].data.shift();
+  }
+  riskChart.update();
+  byId("avg-risk").textContent = `${avg.toFixed(1)}%`;
 }
 
-// Handle Manual Prediction
-document.getElementById('prediction-form').addEventListener('submit', async (e) => {
-    e.preventDefault();
-    const btn = e.target.querySelector('button');
-    btn.innerText = 'Analyzing...';
-
-    const payload = {
-        user_id: document.getElementById('user-id').value,
-        transaction_amount: parseFloat(document.getElementById('txn-amount').value),
-        transaction_hour: new Date().getHours(),
-        location_change: parseInt(document.getElementById('txn-location').value),
-        device_type: parseInt(document.getElementById('txn-device').value),
-        status: document.getElementById('txn-status').value
-    };
-
-    try {
-        const response = await fetch(`${API_URL}/predict`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(payload)
-        });
-        const result = await response.json();
-
-        const resultDiv = document.getElementById('prediction-result');
-        resultDiv.classList.remove('hidden', 'safe', 'fraud');
-        resultDiv.classList.add(result.is_suspicious ? 'fraud' : 'safe');
-
-        resultDiv.innerHTML = `
-            <h4>Result: ${result.is_suspicious ? 'SUSPICIOUS' : 'TRUSTED'}</h4>
-            <p>Risk Score: ${result.risk_score}% | AI Analysis: ${result.details.ai_intelligence}% | Rule Flags: ${result.details.rule_flags}%</p>
-            <div class="xai-reasoning">
-                <strong>AI Reasoning:</strong> ${result.reasoning}
-            </div>
-            ${result.details.behavioral_alert ? '<p class="behavior-warning" style="color: #ef4444; font-weight: bold; margin-top: 10px;">⚠️ SUDDEN BEHAVIORAL CHANGE DETECTED</p>' : ''}
-        `;
-    } catch (err) {
-        alert('Backend Error: Make sure app.py is running on port 5000');
-    } finally {
-        btn.innerText = 'Analyze Risk';
+async function fetchTransactions() {
+  try {
+    const data = await apiFetch("/stream");
+    if (!Array.isArray(data)) throw new Error("Unexpected stream response.");
+    data.forEach((txn) => latestTransactions.set(txn.id, txn));
+    allTransactions = data;
+    byId("tx-count").textContent = String(data.length);
+    byId("threat-count").textContent = String(data.filter(t => t.is_suspicious).length);
+    renderLogs(); updateChart(data); showApiStatus("API connected", true);
+  } catch (error) {
+    showApiStatus("API unavailable", false);
+    if (!allTransactions.length) {
+      const logs = byId("transaction-logs"); logs.replaceChildren();
+      textCell(logs, "div", "log-item loading", error.message);
     }
+    console.error(error);
+  }
+}
+
+byId("prediction-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const button = event.currentTarget.querySelector("button[type=submit]");
+  const original = button.textContent; button.textContent = "Analyzing…"; button.disabled = true;
+  const payload = {
+    user_id: byId("user-id").value.trim(),
+    transaction_amount: Number(byId("txn-amount").value),
+    transaction_hour: new Date().getHours(),
+    location_change: Number(byId("txn-location").value),
+    device_type: Number(byId("txn-device").value),
+    status: byId("txn-status").value
+  };
+  const resultDiv = byId("prediction-result");
+  try {
+    const result = await apiFetch("/predict", { method: "POST",
+      headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
+    resultDiv.replaceChildren();
+    resultDiv.classList.remove("hidden", "safe", "fraud");
+    resultDiv.classList.add(result.is_suspicious ? "fraud" : "safe");
+    textCell(resultDiv, "h4", "", `Result: ${result.is_suspicious ? "SUSPICIOUS" : "NOT FLAGGED"}`);
+    textCell(resultDiv, "p", "", `Risk score: ${result.risk_score}% | XGBoost: ${result.details.ai_intelligence}% | Rule score: ${result.details.rule_flags}%`);
+    const explain = document.createElement("div"); explain.className = "xai-reasoning";
+    textCell(explain, "strong", "", "Risk explanation");
+    textCell(explain, "p", "", result.reasoning);
+    resultDiv.appendChild(explain);
+  } catch (error) {
+    resultDiv.replaceChildren(); resultDiv.classList.remove("hidden","safe","fraud");
+    textCell(resultDiv, "p", "", error.message);
+    resultDiv.classList.remove("hidden");
+  } finally { button.textContent = original; button.disabled = false; }
 });
 
-// CSV Upload Logic
-document.getElementById('csv-upload').addEventListener('change', async (e) => {
-    const file = e.target.files[0];
-    if (!file) return;
-
-    const status = document.getElementById('upload-status');
-    status.innerText = 'Training AI...';
-
-    const formData = new FormData();
-    formData.append('file', file);
-
-    try {
-        const response = await fetch(`${API_URL}/upload`, {
-            method: 'POST',
-            body: formData
-        });
-        const result = await response.json();
-        status.innerText = result.status;
-        alert('AI Training Complete on New Dataset!');
-        fetchTransactions();
-    } catch (err) {
-        status.innerText = 'Upload failed';
-        alert('Error uploading dataset');
-    }
+byId("csv-upload").addEventListener("change", async (event) => {
+  const file = event.target.files[0]; if (!file) return;
+  const status = byId("upload-status"); status.textContent = "Validating and training…";
+  const form = new FormData(); form.append("file", file);
+  try {
+    const result = await apiFetch("/upload", { method: "POST", body: form });
+    status.textContent = result.status;
+    alert(`Training complete. Precision: ${result.metrics.precision}; Recall: ${result.metrics.recall}`);
+    await fetchTransactions();
+  } catch (error) { status.textContent = error.message; }
+  finally { event.target.value = ""; }
 });
 
-// Auto-refresh every 5 seconds
-setInterval(fetchTransactions, 5000);
-fetchTransactions();
-
-document.getElementById('refresh-btn').onclick = fetchTransactions;
+byId("refresh-btn").addEventListener("click", fetchTransactions);
+if (apiConfigured) fetchTransactions();
+else {
+  showApiStatus("Backend not configured", false);
+  byId("transaction-logs").replaceChildren();
+  textCell(byId("transaction-logs"), "div", "log-item loading",
+    "Static dashboard is ready. Deploy the Flask API and set frontend/config.js to enable predictions.");
+}
+setInterval(() => { if (apiConfigured) fetchTransactions(); }, 15000);
