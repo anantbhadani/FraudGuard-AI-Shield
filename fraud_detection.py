@@ -1,171 +1,131 @@
-import pandas as pd
 import numpy as np
-from sklearn.preprocessing import StandardScaler
-from sklearn.ensemble import IsolationForest
+import pandas as pd
 import xgboost as xgb
+from sklearn.ensemble import IsolationForest
+from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_score, confusion_matrix, roc_auc_score, average_precision_score
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import StandardScaler
+from pathlib import Path
+
+FEATURES = ["transaction_amount", "location_change", "device_type", "status_n"]
+STATUS = {"Success": 0, "Failed": 1, "Pending": 2}
 
 class FraudDetector:
     def __init__(self):
-        self.xgb_model = xgb.XGBClassifier(n_estimators=100, max_depth=5, learning_rate=0.1)
-        self.iso_forest = IsolationForest(contamination=0.05, random_state=42)
-        self.scaler = StandardScaler()
+        self.xgb_model = self.iso_forest = self.scaler = None
         self.is_trained = False
-        self.user_history = {} 
-        self.training_data = None 
-        self.status_map = {'Success': 0, 'Failed': 1, 'Pending': 2} # Encode categorical status
+        self.training_data = None
+        self.user_history = {}  # only confirmed legitimate transactions
+        self.metrics = {}
 
     def create_dummy_data(self, n_samples=2000):
-        np.random.seed(42)
-        data = {
-            'transaction_amount': np.random.uniform(10, 10000, n_samples),
-            'transaction_hour': np.random.randint(0, 24, n_samples),
-            'location_change': np.random.choice([0, 1], n_samples, p=[0.85, 0.15]),
-            'device_type': np.random.choice([0, 1, 2], n_samples), 
-            'is_fraud': np.zeros(n_samples)
-        }
-        df = pd.DataFrame(data)
-        
-        # LOGIC: Sudden Change = Suspicious
-        # 1. Any location change is inherently suspicious
-        df.loc[df['location_change'] == 1, 'is_fraud'] = np.random.choice([0, 1], len(df[df['location_change'] == 1]), p=[0.2, 0.8])
-        
-        # 2. Device Type 2 (API/Unknown) is higher risk
-        df.loc[df['device_type'] == 2, 'is_fraud'] = np.random.choice([0, 1], len(df[df['device_type'] == 2]), p=[0.4, 0.6])
-        
-        # 3. Both together = Guaranteed Suspicion
-        both_mask = (df['location_change'] == 1) & (df['device_type'] == 2)
-        df.loc[both_mask, 'is_fraud'] = 1
-        
-        # 4. High amounts still play a role
-        df.loc[df['transaction_amount'] > 8000, 'is_fraud'] = 1
+        rng = np.random.default_rng(42)
+        amount = rng.uniform(10, 10000, n_samples)
+        loc = rng.choice([0, 1], n_samples, p=[.85, .15])
+        device = rng.choice([0, 1, 2], n_samples)
+        status = rng.choice(list(STATUS), n_samples, p=[.85, .08, .07])
+        p = np.clip(.015 + .52*loc + .22*(device == 2) + .18*(amount > 8000) + .08*(status == "Failed"), 0, .95)
+        return pd.DataFrame({"user_id":[f"demo_{i%100}" for i in range(n_samples)], "transaction_amount":amount,
+            "location_change":loc, "device_type":device, "status":status, "is_fraud":(rng.random(n_samples)<p).astype(int)})
+
+    @staticmethod
+    def normalise(data):
+        if not isinstance(data, pd.DataFrame): raise ValueError("Training data must be a DataFrame.")
+        required={"transaction_amount","location_change","device_type","is_fraud"}
+        missing=required-set(data.columns)
+        if missing: raise ValueError("Missing required columns: "+", ".join(sorted(missing)))
+        if len(data)<20: raise ValueError("At least 20 rows are required.")
+        df=data.copy()
+        df["transaction_amount"]=pd.to_numeric(df["transaction_amount"],errors="coerce")
+        df.loc[~np.isfinite(df["transaction_amount"]), "transaction_amount"]=np.nan
+        if df["transaction_amount"].isna().all(): raise ValueError("No valid transaction amounts.")
+        if (df["transaction_amount"].dropna()<0).any(): raise ValueError("Amounts cannot be negative.")
+        df["transaction_amount"]=df["transaction_amount"].fillna(df["transaction_amount"].median())
+        for col, allowed in [("location_change",{0,1}),("device_type",{0,1,2})]:
+            v=pd.to_numeric(df[col],errors="coerce")
+            if v.isna().any() or not set(v.unique()).issubset(allowed): raise ValueError(f"Invalid {col}.")
+            df[col]=v.astype(int)
+        if "status" in df:
+            if df["status"].isna().any() or not set(df["status"].astype(str)).issubset(STATUS): raise ValueError("Invalid status.")
+            df["status_n"]=df["status"].map(STATUS).astype(int)
+        else: df["status_n"]=0
+        y=pd.to_numeric(df["is_fraud"],errors="coerce")
+        if y.isna().any() or not set(y.unique()).issubset({0,1}) or y.nunique()!=2: raise ValueError("is_fraud must contain both binary classes 0 and 1.")
+        df["is_fraud"]=y.astype(int)
         return df
 
-    def preprocess(self, df):
-        # 1. Handle NULL/Missing values (Imputation)
-        # Fill missing amounts with the median to avoid skewing logic
-        if 'transaction_amount' in df.columns:
-            df['transaction_amount'] = df['transaction_amount'].fillna(df['transaction_amount'].median())
-        
-        # 2. Handle Categorical Status
-        if 'status' in df.columns:
-            df['status_n'] = df['status'].map(self.status_map).fillna(0).astype(int)
-        else:
-            df['status_n'] = 0 # Default to Success
-            
-        return df
+    def train(self, source="dirty_transaction_history.csv"):
+        if isinstance(source,(str,Path)):
+            try: raw=pd.read_csv(source)
+            except FileNotFoundError: raw=self.create_dummy_data()
+        else: raw=source
+        df=self.normalise(raw); X=df[FEATURES]; y=df["is_fraud"]
+        Xtr,Xte,ytr,yte=train_test_split(X,y,test_size=.2,random_state=42,stratify=y)
+        scaler=StandardScaler(); xtr=scaler.fit_transform(Xtr); xte=scaler.transform(Xte)
+        model=xgb.XGBClassifier(n_estimators=120,max_depth=4,learning_rate=.08,subsample=.9,colsample_bytree=.9,
+            objective="binary:logistic",eval_metric="logloss",random_state=42,n_jobs=2)
+        model.fit(xtr,ytr)
+        iso=IsolationForest(contamination="auto",random_state=42,n_estimators=150).fit(xtr)
+        pred=model.predict(xte); probs=model.predict_proba(xte)[:,1]
+        metrics={"test_rows":int(len(yte)),"accuracy":round(float(accuracy_score(yte,pred)),4),
+            "precision":round(float(precision_score(yte,pred,zero_division=0)),4),
+            "recall":round(float(recall_score(yte,pred,zero_division=0)),4),
+            "f1":round(float(f1_score(yte,pred,zero_division=0)),4),
+            "confusion_matrix":confusion_matrix(yte,pred,labels=[0,1]).tolist()}
+        if yte.nunique()==2:
+            metrics["roc_auc"]=round(float(roc_auc_score(yte,probs)),4)
+            metrics["pr_auc"]=round(float(average_precision_score(yte,probs)),4)
+        # Swap active model only after all fitting succeeds.
+        self.scaler,self.xgb_model,self.iso_forest=scaler,model,iso
+        self.training_data=df.reset_index(drop=True); self.metrics=metrics; self.is_trained=True
+        return metrics
 
-    def train(self, data_source='dirty_transaction_history.csv'):
-        if isinstance(data_source, str):
-            try:
-                df = pd.read_csv(data_source)
-                print(f"Learning from provided dataset: {data_source}")
-            except:
-                print("Dataset not found, creating synthetic context...")
-                df = self.create_dummy_data()
-        else:
-            df = data_source
+    def validate_transaction(self, d):
+        if not isinstance(d,dict): raise ValueError("JSON body must be an object.")
+        missing={"transaction_amount","location_change","device_type"}-set(d)
+        if missing: raise ValueError("Missing fields: "+", ".join(sorted(missing)))
+        try: amount=float(d["transaction_amount"]); loc=int(d["location_change"]); device=int(d["device_type"])
+        except (ValueError,TypeError): raise ValueError("Amount, location and device must be valid numbers.")
+        if not np.isfinite(amount) or amount<0: raise ValueError("Amount must be finite and non-negative.")
+        if loc not in (0,1): raise ValueError("location_change must be 0 or 1.")
+        if device not in (0,1,2): raise ValueError("device_type must be 0, 1 or 2.")
+        status=d.get("status","Success")
+        if status not in STATUS: raise ValueError("status must be Success, Failed or Pending.")
+        user=str(d.get("user_id","")).strip()
+        if not user or len(user)>128: raise ValueError("user_id is required (max 128 characters).")
+        return {**d,"user_id":user,"transaction_amount":amount,"location_change":loc,"device_type":device,"status":status}
 
-        # Clean the data before training
-        df = self.preprocess(df)
+    def get_sample_records(self,n=5):
+        if self.training_data is None or self.training_data.empty: return []
+        s=self.training_data.sample(n=min(max(int(n),0),len(self.training_data)),random_state=42).copy()
+        s["record_id"]=[f"HIST-{i}" for i in s.index]
+        return s.to_dict("records")
 
-        # Feature selection (Now includes status_n)
-        features = ['transaction_amount', 'location_change', 'device_type', 'status_n']
-        X = df[features]
-        y = df['is_fraud']
-        
-        X_scaled = self.scaler.fit_transform(X)
-        self.xgb_model.fit(X_scaled, y)
-        self.iso_forest.fit(X_scaled)
-        self.training_data = df.copy() 
-        self.is_trained = True
+    def confirm_legitimate(self, data):
+        t=self.validate_transaction(data)
+        self.user_history[t["user_id"]]={"device_type":t["device_type"],"location_change":t["location_change"]}
+        return {"status":"trusted_baseline_updated","user_id":t["user_id"]}
 
-    def get_sample_records(self, n=5):
-        if self.training_data is not None:
-            # Sample real records from the dataset
-            samples = self.training_data.sample(n).to_dict('records')
-            return samples
-        return []
-
-    def predict(self, transaction_data):
-        if not self.is_trained:
-            self.train()
-        
-        user_id = transaction_data.get('user_id', 'unknown')
-        last_txn = self.user_history.get(user_id)
-        
-        # Preprocess the single input
-        df_input = pd.DataFrame([transaction_data])
-        df_input = self.preprocess(df_input)
-        
-        # Core features for the ML models
-        pred_features = ['transaction_amount', 'location_change', 'device_type', 'status_n']
-        X_scaled = self.scaler.transform(df_input[pred_features])
-        
-        # 1. ML-Based Scores
-        prob_xgb = float(self.xgb_model.predict_proba(X_scaled)[0][1])
-        score_iso = float(self.iso_forest.decision_function(X_scaled)[0])
-        risk_iso = 1 / (1 + np.exp(5 * score_iso)) 
-        
-        # 2. Rule-Based Score + Behavioral Analysis
-        rule_risk = 0.0
-        behavioral_alert = False
-        
-        # New Rule: Failed Transactions are risky but not always fraud
-        if transaction_data.get('status') == 'Failed':
-            rule_risk += 0.2
-            
-        if last_txn:
-            # Check for sudden device or location change for SAME user
-            if transaction_data.get('location_change') == 1 and last_txn.get('location_change') == 0:
-                rule_risk += 0.6 # Increased from 0.4
-                behavioral_alert = True
-            if transaction_data.get('device_type') != last_txn.get('device_type'):
-                rule_risk += 0.5 # Increased from 0.3
-                behavioral_alert = True
-        
-        # General rule flags
-        if transaction_data.get('location_change') == 1:
-            rule_risk += 0.2
-            
-        # 3. Final Score
-        # If behavioral change is detected, we give more weight to rules
-        ml_weight = 0.4 if behavioral_alert else 0.6
-        rule_weight = 0.6 if behavioral_alert else 0.4
-        
-        hybrid_risk = ((prob_xgb * 0.7 + risk_iso * 0.3) * ml_weight) + (rule_risk * rule_weight)
-        
-        # If a sudden behavioral change is detected, it should be hard to trust
-        is_suspicious = bool(hybrid_risk > 0.40)
-        if behavioral_alert and hybrid_risk > 0.35:
-            is_suspicious = True
-            
-        hybrid_risk = min(hybrid_risk, 1.0)
-        
-        # Update user history
-        self.user_history[user_id] = transaction_data
-        
-        # 4. Generate XAI Reasoning (Plain English)
-        reasons = []
-        if behavioral_alert:
-            reasons.append("Sudden change in device or location compared to your last session.")
-        if rule_risk > 0.5:
-            reasons.append("Critical security rules triggered (unrecognized patterns).")
-        if prob_xgb > 0.7:
-            reasons.append(f"AI detected a {round(prob_xgb*100)}% match with known historical fraud patterns.")
-        if risk_iso > 0.6:
-            reasons.append("This transaction is a mathematical outlier (completely unique/unseen behavior).")
-        if transaction_data.get('transaction_amount') > 5000:
-            reasons.append(f"High-value transaction detected (Exceeds normal spending thresholds).")
-            
-        reasoning_msg = " ".join(reasons) if reasons else "Transaction aligns with normal behavioral patterns."
-
-        return {
-            'risk_score': float(round(hybrid_risk * 100, 2)),
-            'is_suspicious': is_suspicious,
-            'reasoning': reasoning_msg,
-            'details': {
-                'ai_intelligence': float(round(prob_xgb * 100, 2)),
-                'rule_flags': float(round(rule_risk * 100, 2)),
-                'behavioral_alert': behavioral_alert
-            }
-        }
+    def predict(self,data):
+        if not self.is_trained: self.train()
+        t=self.validate_transaction(data); prior=self.user_history.get(t["user_id"])
+        row=pd.DataFrame([{"transaction_amount":t["transaction_amount"],"location_change":t["location_change"],
+            "device_type":t["device_type"],"status_n":STATUS[t["status"]]}],columns=FEATURES)
+        scaled=self.scaler.transform(row)
+        px=float(self.xgb_model.predict_proba(scaled)[0][1])
+        anomaly=float(1/(1+np.exp(np.clip(5*float(self.iso_forest.decision_function(scaled)[0]),-60,60))))
+        rule=0.; behavioral=False; reasons=[]
+        if t["status"]=="Failed": rule+=.2; reasons.append("Failed transaction status.")
+        if t["location_change"]: rule+=.25; reasons.append("Location-change flag is set.")
+        if prior:
+            if t["device_type"]!=prior["device_type"]: rule+=.3; behavioral=True; reasons.append("Device differs from last confirmed legitimate transaction.")
+            if t["location_change"]: rule+=.25; behavioral=True
+        rule=min(rule,1.); risk=float(np.clip(.65*(.7*px+.3*anomaly)+.35*rule,0,1))
+        if px>.7: reasons.append(f"XGBoost fraud-class score: {px*100:.1f}%.")
+        if anomaly>.65: reasons.append("Isolation Forest detected an unusual pattern.")
+        if t["transaction_amount"]>=5000: reasons.append("High-value transaction (demo threshold 5,000).")
+        return {"risk_score":round(risk*100,2),"is_suspicious":bool(risk>=.4 or (behavioral and risk>=.35)),
+            "reasoning":" ".join(reasons) or "No configured high-risk signals were detected.",
+            "details":{"ai_intelligence":round(px*100,2),"anomaly_score":round(anomaly*100,2),
+                "rule_flags":round(rule*100,2),"behavioral_alert":behavioral,
+                "model_note":"Prototype risk indicators; not calibrated fraud probabilities."}}
