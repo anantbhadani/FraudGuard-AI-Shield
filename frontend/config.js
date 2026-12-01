@@ -1,0 +1,1 @@
+// Replace with your deployed Flask API URL (no trailing slash).\nwindow.FRAUDGUARD_API_URL = "";\n
